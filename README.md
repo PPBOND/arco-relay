@@ -1,22 +1,32 @@
 # Arco Relay
 
-The relay matches two outbound WebSockets and forwards bounded binary ciphertext. It links no Arco Core, agent, desktop or Noise implementation. Run it as a dedicated unprivileged user on the same machine as a trusted TLS terminator. This build binds only to loopback. A public plaintext listener is refused.
+[Arco](https://github.com/PPBOND/arco) 的自建中继服务，用 Rust 编写。工作电脑和访问设备各自向中继发起出站连接，工作电脑无需开放公网端口。会话、文件和审批仍由工作电脑管理。
 
-## Build and configure
+中继只负责匹配连接和双向转发密文，不保存聊天记录，也不持有端到端会话密钥。运营者仍能看到连接地址、时间和流量大小。请在独立可信的站点部署 [Web 客户端](https://github.com/PPBOND/arco/tree/main/apps/web/src/relay)。
 
-From the repository root, run `cargo build --locked --release -p arco-relay`. In a private terminal, run the following once for each host.
+**此版本使用通信协议 v2。请同时更新中继、工作电脑和控制端。** 旧版本不能接入，连接失败时不会降级。
 
-```text
+## 快速开始
+
+需要 Rust 1.100 或更高版本、一个公网可达的 HTTPS 域名、有效证书和同机 TLS 反向代理。中继只监听回环地址。以下命令从仓库根目录执行。
+
+```sh
+cargo build --locked --release -p arco-relay
 target/release/arco-relay generate-key
 ```
 
-1. On the relay server, add the verifier line under the first heading to `/etc/arco-relay/hosts.toml`. Restrict both configuration files to the service owner. Start or restart the relay after replacing verifiers.
-2. On the Windows host, open **Settings → Remote access**. Enter the public **Relay address**, for example `relay.example.org:50000`, and paste the complete **Access key** beginning with `ark_` from the second heading. Choose **Connect**. Use the public TLS port, which defaults to 443 if omitted.
-3. Once connected, [pair each device](https://github.com/PPBOND/arco/blob/main/docs/remote.md#relay) using a fresh temporary invitation. Only the host needs the access key.
+请在私有终端为每台工作电脑单独生成一次密钥。命令拒绝将密钥重定向到文件或管道。输出分两段。
 
-An access key is 69 characters including its prefix. The command refuses redirected output. Keep keys out of URLs, logs, shell history, clipboard history and screenshots. To rotate a key, generate a new one, replace the old verifier on the server and update the host. Keep the verifier line on the server.
+| 输出 | 放在哪里 |
+| --- | --- |
+| 第一段校验行 | 将整行追加到服务器的 `/etc/arco-relay/hosts.toml`，每台主机一行 |
+| 第二段访问密钥 | 只交给对应的工作电脑，在 Arco 的「设置 → 远程访问」中粘贴完整的 `ark_` 开头的字符串 |
 
-Save the following as `/etc/arco-relay/relay.toml`, replacing the example origins. Use an empty array if browser access is unnecessary. Origins are canonical HTTPS origins without a trailing slash.
+不要把访问密钥放进 URL、脚本、日志、截图或 Git。校验行不包含可直接使用的访问密钥。更换密钥时，先在服务器上更新校验行并重启服务，再到工作电脑上点「更换」。
+
+## 配置与启动
+
+将下面的配置保存为 `/etc/arco-relay/relay.toml`。示例域名须替换，HTTPS 地址不带路径或末尾斜杠。仅使用原生 App 时，`web_origins` 可设为 `[]`。
 
 ```toml
 listen = "127.0.0.1:8787"
@@ -28,7 +38,17 @@ max_sockets = 96
 max_circuits = 32
 ```
 
-Run `target/release/arco-relay /etc/arco-relay/relay.toml`. Check `curl -f http://127.0.0.1:8788/ready` and `curl -f http://127.0.0.1:8788/live` on the relay machine. Omit `management` to disable both probes. Never proxy that port. Configure the proxy to overwrite client address headers, reject requests over the header budget, disable buffering and avoid logging credentials. Here is a minimal nginx server block for a dedicated hostname, with a certificate and key already provisioned. Use a dedicated service host with no untrusted local users.
+配置文件仅允许服务账户读取。使用独立的低权限账户启动，确保同机没有不可信用户。
+
+```sh
+target/release/arco-relay /etc/arco-relay/relay.toml
+```
+
+在服务器本机通过 `curl -f http://127.0.0.1:8788/ready` 和 `curl -f http://127.0.0.1:8788/live` 检查服务。省略 `management` 即可关闭探针，管理端口不应对外代理。进程定期输出汇总连接数、失败数和转发字节数。收到 SIGTERM 后停止接收新连接，最多等待 10 秒再退出。
+
+### Nginx 示例
+
+为中继使用独立域名。代理必须覆盖客户端地址头，保留原始 Host，并允许 WebSocket 升级。使用非默认端口时，`listen`、`public_origin`、代理校验的 Host 和客户端填写的端口必须一致。
 
 ```nginx
 server {
@@ -42,7 +62,7 @@ server {
     large_client_header_buffers 2 4k;
     access_log off;
     error_log /dev/null crit;
-    location ~ ^/v1/(control|connect|accept)$ {
+    location ~ ^/v2/(control|connect|accept)$ {
         if ($http_host != "relay.example.org") { return 403; }
         if ($args != "") { return 400; }
         proxy_pass http://127.0.0.1:8787;
@@ -60,19 +80,30 @@ server {
 }
 ```
 
-Use the system trust store on Windows, iOS and Linux. Android currently accepts public WebPKI roots only. Never turn off certificate checks. The relay emits aggregate activity, admission, error, saturation, match and forwarded byte counters at startup, every minute and on shutdown. SIGTERM stops new accepts and allows up to ten seconds to drain. Restrict proxy status and process monitoring to the operator. Production rollout still requires load, failure and soak validation.
+## 添加设备
 
-## Start a headless host
+1. 在工作电脑上打开 Arco 的「设置 → 远程访问」，填写中继地址（如 `relay.example.org` 或 `relay.example.org:50000`）和访问密钥，点击「连接」。默认端口是 443。
+2. 在线后点击「添加设备」。手机使用 Arco 扫码，另一台电脑选择「连接另一台电脑」并粘贴邀请。浏览器使用部署在可信 HTTPS 站点的邀请链接。
+3. 核对两边显示的五组配对码，完全一致才允许连接。配对邀请只能使用一次，有效期 10 分钟。离开设置页只会隐藏二维码，重新生成邀请或停用中继可提前作废。
+4. 在工作电脑的设备列表中撤销不再使用的设备。在访问端删除记录不会撤销主机授权。
 
-On the host, check out [Arco](https://github.com/PPBOND/arco) and run `cargo build --locked --release -p arco-cli --features codex` there. Use the adapter features for the agents installed there. The headless console retains its original file importer. For this console only, run `arco-relay generate-slot --origin https://relay.example.org` with the public origin in a private terminal. Install its verifier on the server and transfer the second output line containing the private configuration securely to an owner-only temporary file on the host. Use the generated name from that file in place of `office` below.
+详见 [远程访问指南](https://github.com/PPBOND/arco/blob/main/docs/remote.md#relay) 和 [原生客户端构建说明](https://github.com/PPBOND/arco/tree/main/apps/mobile)。
 
-1. Run `target/release/arco serve --relay-console` in a private interactive terminal. The console uses the authenticated in-process desktop connector. It refuses redirected input and output.
-2. Enter `configure /private/host.json`. After successful import remove the temporary file. Only the profile name is returned. Protect the host home and avoid restoring old grants from backups.
-3. Enter `start office`. Check `status` until `relayOnline` is true. A supervisor retries transient connection failures. Use `stop` to disable access and clear the resume selection.
-4. Enter `invite office`. Paste the returned `ARCO1.` value into the intended controller. The package expires in ten minutes or when replaced. Verify the HTTPS origin before connecting.
-5. Check `status`. Compare all five fingerprint groups on both screens. Within sixty seconds enter `approve INVITATION_ID` or `deny INVITATION_ID` using the ID from `relayPairing`. A mismatch must be denied. Pairing and ordinary RPC use separate Noise sessions.
-6. Enter `status` to inspect the device list. Enter `revoke DEVICE_ID` to remove a grant with its full `relay:` prefix. Verify the removal before stopping. A failed durable revoke stops access. Repair storage and re-enable the profile in the same process to retry persistence.
+## 协议和性能
 
-## Controller protocol
+- 通信子协议为 `arco.relay.v2`。主机使用 `/v2/control` 保持在线，设备通过 `/v2/connect` 申请连接，主机用一次性票据连接 `/v2/accept`。
+- 配对使用 Noise IKpsk1，已配对设备使用 IK。端点使用 X25519、SHA-256 和带认证的对称加密。支持 AES 加速的原生端优先使用 AES-256-GCM，其他端可使用 ChaCha20-Poly1305。中继不解密业务数据。
+- 连接建立后，每个方向独立转发二进制 WebSocket 消息。主机和控制端直接加密最多 16 KiB 的单条负载。更长的消息才分片，首片额外携带 4 字节总长度。单条密文上限为 16,404 字节。
+- 慢连接通过有界写入和超时隔离。中继不解析会话 JSON，不落盘缓存消息。吞吐与延迟取决于服务器、TLS 代理、网络和设备，不能从单机回环结果推断公网表现。
 
-All endpoints use subprotocol `arco.relay.v1`. See the [wire contract](https://github.com/PPBOND/arco/blob/main/docs/design/relay/arco_relay_analysis.md) and [method catalogue](https://github.com/PPBOND/arco/blob/main/docs/API.md). The current implementation uses one main RPC circuit and rejects the optional read lane. After encrypted acceptance send `app.hello` without a `session` field within four seconds. Check `remoteClient`, protocol version and `relayActionsV1`. Relay `threads.open` returns the regular snapshot plus `incarnation`, `turnId` and `pendingActions`. Refresh `threads.relayActions` on relevant thread events. Send `incarnation` and `actionId` with `threads.respond`, and `incarnation` and `turnId` with `threads.interrupt`. Never automatically replay either action. Use receipt-only recovery after an unknown send outcome. On `response_too_large`, reduce a read page or reconcile a mutation before any further action.
+## 开发
+
+`crates/arco-relay` 是独立服务，`crates/arco-relay-wire` 定义控制消息、访问密钥格式和协议常量。Arco 客户端按 Git 提交固定依赖此仓库。更新协议时需同步更新 Arco 中的依赖和锁文件。
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+采用 [MIT 许可证](LICENSE)。

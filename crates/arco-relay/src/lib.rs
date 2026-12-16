@@ -77,7 +77,7 @@ impl Relay {
     ) -> Result<()> {
         let (ws, path) = timeout(Duration::from_secs(5), self.admission.upgrade(tcp)).await??;
         // Preserve room for host legs when a burst of connects waits for matching.
-        let _public = (path != "/v1/accept")
+        let _public = (path != "/v2/accept")
             .then(|| self.public.try_acquire())
             .transpose()?;
         self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
@@ -89,7 +89,7 @@ impl Relay {
         };
         match (path.as_str(), Control::parse(&text)?) {
             (
-                "/v1/control",
+                "/v2/control",
                 Control::Register {
                     slot,
                     secret,
@@ -101,10 +101,10 @@ impl Relay {
                 send(&mut peer.ws, &lease.ack()).await?;
                 bridge::control(&mut peer.ws, &mut lease.incoming).await
             }
-            ("/v1/accept", Control::Accept { id, ticket }) => {
+            ("/v2/accept", Control::Accept { id, ticket }) => {
                 self.registry.take(&id, &ticket, peer)
             }
-            ("/v1/connect", Control::Connect { route, purpose }) => {
+            ("/v2/connect", Control::Connect { route, purpose }) => {
                 let mut request = self.registry.reserve(&route, purpose)?;
                 let ready = Control::Ready {
                     id: request.id.clone(),

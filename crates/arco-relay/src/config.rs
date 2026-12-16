@@ -141,7 +141,7 @@ impl Admission {
         let one = |name: &str| headers.get_all(name).iter().count() == 1;
         if req.uri().query().is_some()
             || req.uri().authority().is_some()
-            || !matches!(path, "/v1/control" | "/v1/accept" | "/v1/connect")
+            || !matches!(path, "/v2/control" | "/v2/accept" | "/v2/connect")
             || !one("host")
             || headers["host"] != self.config.public_origin[8..]
             || !one("sec-websocket-protocol")
@@ -151,7 +151,7 @@ impl Admission {
         }
         if let Some(origin) = headers.get("origin")
             && (!one("origin")
-                || path != "/v1/connect"
+                || path != "/v2/connect"
                 || !self.config.web_origins.iter().any(|o| origin == o.as_str()))
         {
             return false;
@@ -221,13 +221,14 @@ fn admission_checks_proxy_and_exact_origin() -> Result<()> {
         }),
     };
     for (path, origin, allowed) in [
-        ("/v1/control", None, true),
-        ("/v1/connect", Some("https://web.example"), true),
-        ("/v1/control", Some("https://web.example"), false),
-        ("/v1/accept", Some("https://web.example"), false),
-        ("/v1/connect", Some("null"), false),
-        ("/v1/connect", Some("https://web.example.invalid"), false),
-        ("/v1/connect?code=1", None, false),
+        ("/v1/connect", None, false),
+        ("/v2/control", None, true),
+        ("/v2/connect", Some("https://web.example"), true),
+        ("/v2/control", Some("https://web.example"), false),
+        ("/v2/accept", Some("https://web.example"), false),
+        ("/v2/connect", Some("null"), false),
+        ("/v2/connect", Some("https://web.example.invalid"), false),
+        ("/v2/connect?code=1", None, false),
     ] {
         let mut req = tokio_tungstenite::tungstenite::http::Request::builder()
             .uri(path)
@@ -240,6 +241,10 @@ fn admission_checks_proxy_and_exact_origin() -> Result<()> {
             req.headers_mut().insert("origin", origin.parse()?);
         }
         assert_eq!(admission.check(&req), allowed);
+        let mut old = req.clone();
+        old.headers_mut()
+            .insert("sec-websocket-protocol", "arco.relay.v1".parse()?);
+        assert!(!admission.check(&old));
         req.headers_mut().append("host", "relay.example".parse()?);
         assert!(!admission.check(&req));
     }

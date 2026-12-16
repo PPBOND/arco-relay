@@ -4,8 +4,10 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: &str = "arco.relay.v1";
-pub const FRAME: usize = 16_384;
+pub const PROTOCOL: &str = "arco.relay.v2";
+/// A full 16 KiB payload, a size prefix on the first multi-part record and the AEAD tag.
+pub const PAYLOAD: usize = 16 * 1024;
+pub const FRAME: usize = PAYLOAD + 4 + 16;
 pub const FIRST: usize = 2048;
 
 #[test]
