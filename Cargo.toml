@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/arco-relay", "crates/arco-relay-wire"]
+
+[workspace.package]
+version = "1.1.5"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/PPBOND/arco-relay"
+rust-version = "1.100"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.release.package.serde_json]
+opt-level = 2

@@ -1,0 +1,7 @@
+/target/
+hosts.toml
+relay.toml
+.env
+*.pem
+*.key
+*.log
