@@ -33,8 +33,6 @@ dependencies = [
  "anyhow",
  "base64",
  "getrandom 0.4.3",
- "serde",
- "serde_json",
 ]
 
 [[package]]

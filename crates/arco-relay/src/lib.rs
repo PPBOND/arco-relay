@@ -4,7 +4,7 @@ mod bridge;
 mod config;
 mod registry;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use arco_relay_wire::{Control, FRAME, Purpose, decode};
+use arco_relay_wire::{ACCEPT_PATH, CONNECT_PATH, Control, FRAME, Purpose, REGISTER_PATH, decode};
 pub use config::Config;
 use config::{Admission, Bucket};
 use futures_util::{SinkExt, StreamExt};
@@ -56,15 +56,11 @@ impl Metrics {
 }
 const STALL: Duration = Duration::from_secs(10);
 
-fn digest(secret: &str) -> Result<[u8; 32]> {
-    Ok(Sha256::digest(decode::<32>(secret)?).into())
+fn digest(secret: &[u8; 32]) -> [u8; 32] {
+    Sha256::digest(secret).into()
 }
 async fn send(ws: &mut Socket, msg: &Control) -> Result<()> {
-    timeout(
-        STALL,
-        ws.send(Message::Text(serde_json::to_string(msg)?.into())),
-    )
-    .await??;
+    timeout(STALL, ws.send(Message::binary(msg.encode()))).await??;
     Ok(())
 }
 
@@ -77,19 +73,22 @@ impl Relay {
     ) -> Result<()> {
         let (ws, path) = timeout(Duration::from_secs(5), self.admission.upgrade(tcp)).await??;
         // Preserve room for host legs when a burst of connects waits for matching.
-        let _public = (path != "/v2/accept")
+        let _public = (path != ACCEPT_PATH)
             .then(|| self.public.try_acquire())
             .transpose()?;
         self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
         drop(upgrade);
         let mut peer = Peer { ws, _slot: slot };
-        let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(4), peer.ws.next()).await?
+        let Some(Ok(Message::Binary(frame))) =
+            timeout(Duration::from_secs(4), peer.ws.next()).await?
         else {
             bail!("expected control")
         };
-        match (path.as_str(), Control::parse(&text)?) {
+        let control = Control::parse(&frame)?;
+        drop(frame);
+        match (path, control) {
             (
-                "/v2/control",
+                REGISTER_PATH,
                 Control::Register {
                     slot,
                     secret,
@@ -98,16 +97,14 @@ impl Relay {
             ) => {
                 self.admission.authenticate(&slot, &secret)?;
                 let mut lease = self.registry.register(slot, route)?;
-                send(&mut peer.ws, &lease.ack()).await?;
+                send(&mut peer.ws, &Control::Registered).await?;
                 bridge::control(&mut peer.ws, &mut lease.incoming).await
             }
-            ("/v2/accept", Control::Accept { id, ticket }) => {
-                self.registry.take(&id, &ticket, peer)
-            }
-            ("/v2/connect", Control::Connect { route, purpose }) => {
+            (ACCEPT_PATH, Control::Accept { id, ticket }) => self.registry.take(&id, &ticket, peer),
+            (CONNECT_PATH, Control::Connect { route, purpose }) => {
                 let mut request = self.registry.reserve(&route, purpose)?;
                 let ready = Control::Ready {
-                    id: request.id.clone(),
+                    id: request.id,
                     purpose,
                 };
                 tokio::select! {

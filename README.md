@@ -4,7 +4,7 @@
 
 中继只负责匹配连接和双向转发密文，不保存聊天记录，也不持有端到端会话密钥。运营者仍能看到连接地址、时间和流量大小。请在独立可信的站点部署 [Web 客户端](https://github.com/PPBOND/arco/tree/main/apps/web/src/relay)。
 
-**此版本使用通信协议 v2。请同时更新中继、工作电脑和控制端。** 旧版本不能接入，连接失败时不会降级。
+**此版本使用通信协议 v3。请同时更新中继、反向代理路由、工作电脑、控制端和网页 WASM。** v2 客户端不能接入，连接失败时不会降级。邀请仍以 `ARCO1.` 开头。
 
 ## 快速开始
 
@@ -62,7 +62,7 @@ server {
     large_client_header_buffers 2 4k;
     access_log off;
     error_log /dev/null crit;
-    location ~ ^/v2/(control|connect|accept)$ {
+    location ~ ^/v3/(control|connect|accept)$ {
         if ($http_host != "relay.example.org") { return 403; }
         if ($args != "") { return 400; }
         proxy_pass http://127.0.0.1:8787;
@@ -91,14 +91,15 @@ server {
 
 ## 协议和性能
 
-- 通信子协议为 `arco.relay.v2`。主机使用 `/v2/control` 保持在线，设备通过 `/v2/connect` 申请连接，主机用一次性票据连接 `/v2/accept`。
+- 通信子协议为 `arco.relay.v3`。主机使用 `/v3/control` 保持在线，设备通过 `/v3/connect` 申请连接，主机用一次性票据连接 `/v3/accept`。首条控制消息使用二进制格式，旧版 JSON 消息会被拒绝。
 - 配对使用 Noise IKpsk1，已配对设备使用 IK。端点使用 X25519、SHA-256 和带认证的对称加密。支持 AES 加速的原生端优先使用 AES-256-GCM，其他端可使用 ChaCha20-Poly1305。中继不解密业务数据。
 - 连接建立后，每个方向独立转发二进制 WebSocket 消息。主机和控制端直接加密最多 16 KiB 的单条负载。更长的消息才分片，首片额外携带 4 字节总长度。单条密文上限为 16,404 字节。
+- 新版主机和控制端从 `app.hello` 开始使用二进制 RPC，需一起更新。大消息剩余超过 16 KiB 时，主机可在分片之间插入最多 4 KiB 的控制回复。中继按到达顺序转发每条密文，接收端处理控制回复后继续组装原消息。
 - 慢连接通过有界写入和超时隔离。中继不解析会话 JSON，不落盘缓存消息。吞吐与延迟取决于服务器、TLS 代理、网络和设备，不能从单机回环结果推断公网表现。
 
 ## 开发
 
-`crates/arco-relay` 是独立服务，`crates/arco-relay-wire` 定义控制消息、访问密钥格式和协议常量。Arco 客户端按 Git 提交固定依赖此仓库。更新协议时需同步更新 Arco 中的依赖和锁文件。
+`crates/arco-relay` 是独立服务，`crates/arco-relay-wire` 定义控制消息、访问密钥格式和帧上限。Arco 的 Cargo 清单固定中继依赖版本。主机、桌面和移动端从对应的 `arco` 源码构建，二进制 RPC 编码和控制回复上限位于 `arco/crates/arco-relay-channel`。
 
 ```sh
 cargo fmt --all -- --check

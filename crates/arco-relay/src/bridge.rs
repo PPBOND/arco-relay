@@ -11,7 +11,7 @@ struct Heartbeat {
 }
 impl Heartbeat {
     fn new() -> Result<Self> {
-        let phase = u16::from_be_bytes(decode(&arco_relay_wire::random::<2>()?)?) % 25000;
+        let phase = u16::from_be_bytes(arco_relay_wire::random_bytes()?) % 25000;
         Ok(Self {
             pong: AtomicU64::new(0),
             sent: 0,
@@ -104,5 +104,70 @@ async fn pump(
         };
         timeout(STALL, writer.send(message)).await??;
         forwarded.fetch_add(size as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_relay_wire::PAYLOAD;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn leg() -> Result<(Socket, Socket)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (peer, (relay, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr()?),
+            listener.accept()
+        )?;
+        Ok((
+            Socket::from_raw_socket(peer, Role::Client, None).await,
+            Socket::from_raw_socket(relay, Role::Server, Some(config::socket_config())).await,
+        ))
+    }
+
+    async fn receive(socket: &mut Socket) -> Result<Message> {
+        loop {
+            match socket.next().await.context("closed")?? {
+                Message::Ping(_) => socket.flush().await?,
+                Message::Pong(_) => continue,
+                message => return Ok(message),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_interleaved_binary_records_in_both_directions() -> Result<()> {
+        let (mut host, mut left) = leg().await?;
+        let (mut device, mut right) = leg().await?;
+        let forwarded = AtomicU64::default();
+        let tag = FRAME - PAYLOAD - 4;
+        let first = Message::binary(vec![0xff; FRAME]);
+        let request = Message::binary(vec![0x80; 10 + tag]);
+        let reply = Message::binary(vec![0x81; 4096 + tag]);
+        let next = Message::binary(vec![0xfe; PAYLOAD + tag]);
+        let last = Message::binary(vec![0xfb; reply.len()]);
+        let expected = first.len() + request.len() + reply.len() + next.len() + last.len();
+        let exchange = async {
+            host.send(first.clone()).await?;
+            assert_eq!(receive(&mut device).await?, first);
+            device.send(request.clone()).await?;
+            assert_eq!(receive(&mut host).await?, request);
+            for frame in [&reply, &next, &last] {
+                host.send(frame.clone()).await?;
+            }
+            for frame in [&reply, &next, &last] {
+                assert_eq!(&receive(&mut device).await?, frame);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = run(&mut left, &mut right, &forwarded) => {
+                result?;
+                bail!("bridge stopped during exchange");
+            }
+            result = timeout(Duration::from_secs(3), exchange) => result??,
+        }
+        assert_eq!(forwarded.load(Ordering::Relaxed), expected as u64);
+        Ok(())
     }
 }

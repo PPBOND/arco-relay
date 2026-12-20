@@ -3,20 +3,20 @@ use super::*;
 #[test]
 fn bounded_reservations_and_generation_cleanup() -> Result<()> {
     let registry = Registry::new(2);
-    let host = registry.register("slot".into(), "route".into())?;
-    assert!(registry.register("other".into(), "route".into()).is_err());
-    assert!(registry.reserve("route", Purpose::Read).is_err());
-    let one = registry.reserve("route", Purpose::Pair)?;
-    let two = registry.reserve("route", Purpose::Rpc)?;
-    assert!(registry.reserve("route", Purpose::Rpc).is_err());
+    let route = [2; 24];
+    let host = registry.register([1; 16], route)?;
+    assert!(registry.register([3; 16], route).is_err());
+    let one = registry.reserve(&route, Purpose::Pair)?;
+    let two = registry.reserve(&route, Purpose::Rpc)?;
+    assert!(registry.reserve(&route, Purpose::Rpc).is_err());
     drop(host);
     assert!(one.stop.is_cancelled() && two.stop.is_cancelled());
-    let _replacement = registry.register("slot".into(), "route".into())?;
+    let _replacement = registry.register([1; 16], route)?;
     drop((one, two));
-    assert!(registry.reserve("route", Purpose::Rpc).is_ok());
+    assert!(registry.reserve(&route, Purpose::Rpc).is_ok());
     Ok(())
 }
-use arco_relay_wire::random;
+use arco_relay_wire::random_bytes;
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
@@ -24,8 +24,8 @@ type Permit = OwnedSemaphorePermit;
 
 #[derive(Default)]
 struct Tables {
-    hosts: HashMap<String, Arc<Host>>,
-    pending: HashMap<String, Pending>,
+    hosts: HashMap<[u8; 24], Arc<Host>>,
+    pending: HashMap<[u8; 16], Pending>,
 }
 
 pub struct Registry {
@@ -35,8 +35,7 @@ pub struct Registry {
     pairs: Arc<Semaphore>,
 }
 struct Host {
-    slot: String,
-    epoch: String,
+    slot: [u8; 16],
     notify: mpsc::Sender<Control>,
     stop: CancellationToken,
     pending: Arc<Semaphore>,
@@ -45,7 +44,7 @@ struct Host {
 }
 pub struct Lease<'a> {
     owner: &'a Registry,
-    route: String,
+    route: [u8; 24],
     host: Arc<Host>,
     pub incoming: mpsc::Receiver<Control>,
 }
@@ -58,7 +57,7 @@ struct Pending {
 }
 pub struct Match<'a> {
     owner: &'a Registry,
-    pub id: String,
+    pub id: [u8; 16],
     pub stop: CancellationToken,
     pub deadline: Instant,
     pub accepted: oneshot::Receiver<Peer>,
@@ -74,11 +73,10 @@ impl Registry {
             pairs: Arc::new(Semaphore::new(max.saturating_sub(8).max(1))),
         }
     }
-    pub fn register(&self, slot: String, route: String) -> Result<Lease<'_>> {
+    pub fn register(&self, slot: [u8; 16], route: [u8; 24]) -> Result<Lease<'_>> {
         let (notify, incoming) = mpsc::channel(4);
         let host = Arc::new(Host {
             slot,
-            epoch: random::<16>()?,
             notify,
             stop: CancellationToken::new(),
             pending: Arc::new(Semaphore::new(2)),
@@ -92,7 +90,7 @@ impl Registry {
                 && !tables.hosts.values().any(|h| h.slot == host.slot),
             "duplicate host"
         );
-        tables.hosts.insert(route.clone(), host.clone());
+        tables.hosts.insert(route, host.clone());
         Ok(Lease {
             owner: self,
             route,
@@ -100,11 +98,10 @@ impl Registry {
             incoming,
         })
     }
-    pub fn reserve(&self, route: &str, purpose: Purpose) -> Result<Match<'_>> {
-        ensure!(purpose != Purpose::Read, "read lane disabled");
-        let id = random::<16>()?;
-        let ticket = random::<32>()?;
-        let hash = digest(&ticket)?;
+    pub fn reserve(&self, route: &[u8; 24], purpose: Purpose) -> Result<Match<'_>> {
+        let id = random_bytes()?;
+        let ticket = random_bytes()?;
+        let hash = digest(&ticket);
         let (send, accepted) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut tables = self.tables.lock().unwrap();
@@ -130,11 +127,11 @@ impl Registry {
                 host.pending.clone().try_acquire_owned()?,
             ],
         };
-        tables.pending.insert(id.clone(), pending);
+        tables.pending.insert(id, pending);
         drop(tables);
         let request = Match {
             owner: self,
-            id: id.clone(),
+            id,
             stop: host.stop.clone(),
             deadline,
             accepted,
@@ -150,8 +147,8 @@ impl Registry {
             .map_err(|_| anyhow!("busy"))?;
         Ok(request)
     }
-    pub fn take(&self, id: &str, ticket: &str, peer: Peer) -> Result<()> {
-        let hash = digest(ticket)?;
+    pub fn take(&self, id: &[u8; 16], ticket: &[u8; 32], peer: Peer) -> Result<()> {
+        let hash = digest(ticket);
         let mut tables = self.tables.lock().unwrap();
         let pending = tables.pending.get(id).context("unknown match")?;
         ensure!(
@@ -163,13 +160,6 @@ impl Registry {
         let pending = tables.pending.remove(id).unwrap();
         drop(tables);
         pending.send.send(peer).map_err(|_| anyhow!("disconnected"))
-    }
-}
-impl Lease<'_> {
-    pub fn ack(&self) -> Control {
-        Control::Registered {
-            epoch: self.host.epoch.clone(),
-        }
     }
 }
 impl Drop for Lease<'_> {

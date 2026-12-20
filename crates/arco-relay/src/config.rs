@@ -84,7 +84,7 @@ impl Limits {
 
 pub struct Admission {
     config: Config,
-    hosts: HashMap<String, [u8; 32]>,
+    hosts: HashMap<[u8; 16], [u8; 32]>,
     limits: Mutex<Limits>,
 }
 impl Admission {
@@ -110,8 +110,7 @@ impl Admission {
         ensure!(!raw.is_empty(), "no hosts");
         let mut hosts = HashMap::new();
         for (slot, hash) in raw {
-            decode::<16>(&slot)?;
-            hosts.insert(slot, decode(&hash)?);
+            hosts.insert(decode(&slot)?, decode(&hash)?);
         }
         Ok(Self {
             config,
@@ -123,81 +122,84 @@ impl Admission {
             }),
         })
     }
-    pub fn authenticate(&self, slot: &str, secret: &str) -> Result<()> {
+    pub fn authenticate(&self, slot: &[u8; 16], secret: &[u8; 32]) -> Result<()> {
         ensure!(
             bool::from(
                 self.hosts
                     .get(slot)
                     .context("denied")?
-                    .ct_eq(&digest(secret)?)
+                    .ct_eq(&digest(secret))
             ),
             "denied"
         );
         Ok(())
     }
-    fn check(&self, req: &Request) -> bool {
-        let path = req.uri().path();
+    fn check(&self, req: &Request) -> Option<&'static str> {
+        let path = match req.uri().path() {
+            REGISTER_PATH => REGISTER_PATH,
+            CONNECT_PATH => CONNECT_PATH,
+            ACCEPT_PATH => ACCEPT_PATH,
+            _ => return None,
+        };
         let headers = req.headers();
         let one = |name: &str| headers.get_all(name).iter().count() == 1;
         if req.uri().query().is_some()
             || req.uri().authority().is_some()
-            || !matches!(path, "/v2/control" | "/v2/accept" | "/v2/connect")
             || !one("host")
             || headers["host"] != self.config.public_origin[8..]
             || !one("sec-websocket-protocol")
             || headers["sec-websocket-protocol"] != PROTOCOL
         {
-            return false;
+            return None;
         }
         if let Some(origin) = headers.get("origin")
             && (!one("origin")
-                || path != "/v2/connect"
+                || path != CONNECT_PATH
                 || !self.config.web_origins.iter().any(|o| origin == o.as_str()))
         {
-            return false;
+            return None;
         }
         // Only the trusted loopback TLS proxy may reach this listener. It must overwrite X-Real-IP.
-        let Some(ip) = headers
+        let ip = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
-        else {
-            return false;
-        };
-        one("x-real-ip") && self.limits.lock().unwrap().allow(ip)
+            .and_then(|s| s.parse().ok())?;
+        (one("x-real-ip") && self.limits.lock().unwrap().allow(ip)).then_some(path)
     }
     // tungstenite fixes the callback error type to an unboxed HTTP response.
     #[allow(clippy::result_large_err)]
-    pub async fn upgrade(&self, tcp: TcpStream) -> Result<(Socket, String)> {
+    pub async fn upgrade(&self, tcp: TcpStream) -> Result<(Socket, &'static str)> {
         tcp.set_nodelay(true)?;
-        let mut path = String::new();
+        let mut path = None;
         let ws = accept_hdr_async_with_config(
             tcp,
             |req: &Request, mut response: Response| {
-                if !self.check(req) {
+                path = self.check(req);
+                if path.is_none() {
                     let mut error = tokio_tungstenite::tungstenite::http::Response::new(None);
                     *error.status_mut() =
                         tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
                     return Err(error);
                 }
-                path = req.uri().path().to_owned();
                 response
                     .headers_mut()
                     .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
                 Ok(response)
             },
-            Some(
-                WebSocketConfig::default()
-                    .read_buffer_size(FRAME)
-                    .write_buffer_size(0)
-                    .max_write_buffer_size(FRAME * 3)
-                    .max_frame_size(Some(FRAME))
-                    .max_message_size(Some(FRAME)),
-            ),
+            Some(socket_config()),
         )
         .await?;
-        Ok((ws, path))
+        Ok((ws, path.context("missing endpoint")?))
     }
+}
+
+pub(super) fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(FRAME)
+        .write_buffer_size(0)
+        .max_write_buffer_size(FRAME * 3)
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
 }
 
 #[test]
@@ -221,32 +223,32 @@ fn admission_checks_proxy_and_exact_origin() -> Result<()> {
         }),
     };
     for (path, origin, allowed) in [
-        ("/v1/connect", None, false),
-        ("/v2/control", None, true),
-        ("/v2/connect", Some("https://web.example"), true),
-        ("/v2/control", Some("https://web.example"), false),
-        ("/v2/accept", Some("https://web.example"), false),
-        ("/v2/connect", Some("null"), false),
-        ("/v2/connect", Some("https://web.example.invalid"), false),
-        ("/v2/connect?code=1", None, false),
+        ("/v2/connect", None, false),
+        ("/v3/control", None, true),
+        ("/v3/connect", Some("https://web.example"), true),
+        ("/v3/control", Some("https://web.example"), false),
+        ("/v3/accept", Some("https://web.example"), false),
+        ("/v3/connect", Some("null"), false),
+        ("/v3/connect", Some("https://web.example.invalid"), false),
+        ("/v3/connect?code=1", None, false),
     ] {
         let mut req = tokio_tungstenite::tungstenite::http::Request::builder()
             .uri(path)
             .header("host", "relay.example")
             .header("sec-websocket-protocol", PROTOCOL)
             .body(())?;
-        assert!(!admission.check(&req));
+        assert!(admission.check(&req).is_none());
         req.headers_mut().insert("x-real-ip", "192.0.2.1".parse()?);
         if let Some(origin) = origin {
             req.headers_mut().insert("origin", origin.parse()?);
         }
-        assert_eq!(admission.check(&req), allowed);
+        assert_eq!(admission.check(&req), allowed.then_some(path));
         let mut old = req.clone();
         old.headers_mut()
-            .insert("sec-websocket-protocol", "arco.relay.v1".parse()?);
-        assert!(!admission.check(&old));
+            .insert("sec-websocket-protocol", "arco.relay.v2".parse()?);
+        assert!(admission.check(&old).is_none());
         req.headers_mut().append("host", "relay.example".parse()?);
-        assert!(!admission.check(&req));
+        assert!(admission.check(&req).is_none());
     }
     Ok(())
 }
